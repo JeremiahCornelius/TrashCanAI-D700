@@ -140,7 +140,7 @@ trash-ai alt-text --html screenshot.jpg
 *(Optional: set `TRASH_AI_SSH_TARGET=user@<mac-pro-ip>` to let `trash-ai` auto-start `llama-server` over SSH if it isn't running yet. On a D700 node with the service installed, prefer `trashcan-mode ai`: SSH auto-start launches the server outside systemd and replaces the node's preset file with your workstation's copy. `trash-ai` does not send an API key yet.)*
 
 ### 4. Thermal Governor (`trashcan-thermal` / [`scripts/trashcan-thermal`](scripts/trashcan-thermal))
-> **NOTE:** Without these, the upstream TrashCanAI will undercool your Macintosh Pro with D700s and cause SMC-triggered thermal shutdown. Over time this may damage your hardware permanently!
+> **NOTE:** Upstream's defaults (GPU DPM forced high on both cards) do not account for GPU heat in fan control. On D700 machines, especially with a CPU-only fan daemon such as `mbpfan`, this WILL CAUSE SMC-triggered thermal shutdowns. Sustained operation near thermal limits can damage GPU adhesion to heat-sinks and also shorten hardware life.
 
 Installed as `trashcan-thermal.service`:
 * **Fan curve:** raises the SMC fan floor from the hottest CPU package or GPU die, from 1300 rpm at 55 °C to 1900 rpm at 70 °C.
