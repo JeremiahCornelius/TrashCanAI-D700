@@ -1,0 +1,607 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# trashcan-thermal — MacPro6,1 thermal governor for TrashCanAI   (rev 2)
+#
+#   * Fan control on a curve driven by the hottest CPU package / GPU die / any
+#     SMC sensor listed in SMC_DRIVE_SENSORS.
+#       FAN_MODE=min     (default) force SMC auto mode (fanN_manual=0) and raise
+#                        the floor (fanN_min). SMC keeps authority to go higher.
+#       FAN_MODE=manual  fanN_manual=1 + fanN_output=target. Daemon owns the fan;
+#                        auto mode is restored on every exit path.
+#       FAN_MODE=off     no fan writes at all (coexist with mbpfan); emergency
+#                        DPM/CPU demotion and logging stay active.
+#     Other fan daemons (FAN_CONFLICTS, default mbpfan macfanctld) are stopped
+#     at daemon start in min/manual mode — two writers on one fan is unsafe.
+#     Kernel 7.x applesmc (hwmon_info) exposes fanN_min + fanN_target and no
+#     fanN_manual; manual fallback is only used when fanN_manual exists.
+#     Every write is read back. If 'min' writes don't stick and
+#     FAN_ALLOW_MANUAL=1, the daemon switches to 'manual' on its own.
+#   * Fan-response check: target high but rpm not following → crit log.
+#   * Emergency demotion: GPU/CPU near trip → amdgpu DPM 'low', CPU capped,
+#     fans max. Restored with hysteresis.
+#   * Crash-survivable log: one fsync'd line per interval, including the SMC
+#     sensors in SMC_WATCH_SENSORS, to /var/log/trashcan-thermal.log.
+#
+# Modes:
+#   trashcan-thermal --daemon     governor (root; systemd unit)
+#   trashcan-thermal --selftest   prove the fan responds to min/manual (root)
+#   trashcan-thermal --read-max   hottest driving temp in °C (no root)
+#   trashcan-thermal --status     one reading + fan registers + all SMC sensors
+#
+# Config: /etc/default/trashcan-thermal (managed by restore script), then
+#         /etc/default/trashcan-thermal.local (yours; never overwritten)
+# ==============================================================================
+
+set -uo pipefail
+
+for _conf in /etc/default/trashcan-thermal /etc/default/trashcan-thermal.local; do
+    # shellcheck disable=SC1090
+    [ -r "$_conf" ] && . "$_conf"
+done
+
+: "${INTERVAL:=2}"
+: "${FAN_MODE:=min}"              # min | manual | off
+: "${FAN_CONFLICTS:=mbpfan macfanctld}"
+: "${FAN_ALLOW_MANUAL:=1}"        # fall back to manual if min writes don't stick
+: "${FAN_FLOOR:=1300}"
+: "${T_LOW:=55}"
+: "${T_HIGH:=70}"
+: "${FAN_STEP:=50}"
+: "${FAN_HOLD:=20}"               # s a lower target must persist before the floor drops
+: "${GPU_EMERG:=90}"
+: "${GPU_CLEAR:=76}"
+: "${CPU_EMERG:=}"                # blank = coretemp 'high' + 6, capped at crit - 6
+: "${CPU_CLEAR_DELTA:=12}"
+: "${EMERG_PERF_PCT:=50}"
+: "${GPU_EMERG_ACTION:=pause}"    # pause | dpm | none   (see note at enter_emergency)
+: "${EMERG_PAUSE_COMM:=^(llama-server|llama-bench|llama-cli|llama|llama-mtmd-cli)$}"
+: "${EMERG_MIN_HOLD:=30}"         # s an emergency stays active before it may clear
+: "${PAUSED_FILE:=/run/trashcan-thermal.paused}"
+: "${DPM_RESTORE:=auto}"
+: "${SMC_DRIVE_SENSORS:=}"        # e.g. "Te0T:-15" → Te0T minus 15 °C joins the curve
+: "${SMC_WATCH_SENSORS:=Te0T TG0D TG1D TC0P TPCD Tp0T TH0V TM1a}"
+: "${LOG:=/var/log/trashcan-thermal.log}"
+: "${LOG_MAX_BYTES:=8388608}"
+
+smc_dir() {   # applesmc attrs live in platform dir (old) or hwmon/hwmonN (new)
+    local h
+    for h in /sys/class/hwmon/hwmon*; do
+        [ "$(cat "$h/name" 2>/dev/null)" = "applesmc" ] || continue
+        h=$(readlink -f "$h")
+        if [ -e "$h/fan1_input" ] || [ -e "$h/temp1_input" ]; then echo "$h"; return; fi
+        if [ -e "$h/device/fan1_input" ]; then readlink -f "$h/device"; return; fi
+    done
+    for h in /sys/devices/platform/applesmc.*/hwmon/hwmon* /sys/devices/platform/applesmc.*; do
+        [ -e "$h/fan1_input" ] && { echo "$h"; return; }
+    done
+    echo /sys/devices/platform/applesmc.768
+}
+SMC=$(smc_dir)
+
+declare -A SMC_PATH=()
+smc_index() {   # SMC key label → temp*_input path; built once, not per sample
+    local f k
+    SMC_PATH=()
+    for f in "$SMC"/temp*_label; do
+        [ -e "$f" ] || continue
+        k=$(rd "$f") && [ -n "$k" ] && SMC_PATH[$k]=${f%_label}_input
+    done
+    return 0
+}
+PSTATE=/sys/devices/system/cpu/intel_pstate
+ACTIVE_MODE="$FAN_MODE"
+MIN_MISS=0
+
+rd() {   # builtin read: no fork/exec of cat per sysfs attribute
+    local v=""
+    { IFS= read -r v < "$1"; } 2>/dev/null || [ -n "$v" ] || return 1
+    printf '%s' "$v"
+}
+isnum() { [[ "${1:-}" =~ ^-?[0-9]+$ ]]; }
+slog() { logger -t trashcan-thermal -p "daemon.$1" "$2" 2>/dev/null || true; }
+
+# ---------------------------------------------------------------- sensors ----
+coretemp_hwmons() {
+    local h
+    for h in /sys/class/hwmon/hwmon*; do
+        [ "$(rd "$h/name")" = "coretemp" ] && echo "$h"
+    done
+    return 0
+}
+
+coretemp_field() {   # $1 = input|max|crit ; input → max over sensors, else min
+    local h f v r=0 first=1
+    for h in $(coretemp_hwmons); do
+        for f in "$h"/temp*_"$1"; do
+            v=$(rd "$f"); isnum "$v" || continue
+            if [ "$1" = input ]; then [ "$v" -gt "$r" ] && r=$v
+            elif [ "$first" -eq 1 ] || [ "$v" -lt "$r" ]; then r=$v; first=0; fi
+        done
+    done
+    echo $(( r / 1000 ))
+}
+cpu_max() { coretemp_field input; }
+
+amd_cards() {
+    local c
+    for c in /sys/class/drm/card*; do
+        [[ "${c##*/}" =~ ^card[0-9]+$ ]] || continue
+        [ "$(rd "$c/device/vendor")" = "0x1002" ] && echo "$c"
+    done
+    return 0
+}
+
+gpu_temps() {
+    local c f v out=()
+    for c in $(amd_cards); do
+        for f in "$c"/device/hwmon/hwmon*/temp1_input; do
+            v=$(rd "$f"); isnum "$v" && out+=( $(( v / 1000 )) )
+        done
+    done
+    echo "${out[*]:-}"
+}
+
+gpu_max() {
+    local t m=0
+    for t in $(gpu_temps); do [ "$t" -gt "$m" ] && m=$t; done
+    echo "$m"
+}
+
+smc_by_label() {   # $1 = SMC key, e.g. Te0T → °C, or empty when missing/invalid
+    local p=${SMC_PATH[$1]:-} v
+    [ -n "$p" ] || return 0
+    v=$(rd "$p"); isnum "$v" || return 0
+    [ "$v" -le 0 ] || [ "$v" -ge 127000 ] && return 0
+    echo $(( v / 1000 ))
+}
+
+smc_hottest() {
+    local f v lbl best=0 bestl="-"
+    [ -d "$SMC" ] || { echo "-"; return; }
+    for f in "$SMC"/temp*_input; do
+        v=$(rd "$f"); isnum "$v" || continue
+        [ "$v" -le 0 ] || [ "$v" -ge 127000 ] && continue
+        if [ "$v" -gt "$best" ]; then
+            best=$v; lbl=$(rd "${f%_input}_label"); bestl=${lbl:-${f##*/}}
+        fi
+    done
+    echo "${bestl}:$(( best / 1000 ))"
+}
+
+smc_watch() {
+    local k v out=()
+    for k in $SMC_WATCH_SENSORS; do
+        v=$(smc_by_label "$k"); out+=( "${k}=${v:-na}" )
+    done
+    echo "${out[*]:-}"
+}
+
+smc_drive_max() {   # max of (sensor + offset) over SMC_DRIVE_SENSORS
+    local e k off v m=0
+    for e in $SMC_DRIVE_SENSORS; do
+        k=${e%%:*}; off=0; [ "$k" != "$e" ] && off=${e#*:}
+        isnum "$off" || off=0
+        v=$(smc_by_label "$k"); isnum "$v" || continue
+        v=$(( v + off )); [ "$v" -gt "$m" ] && m=$v
+    done
+    echo "$m"
+}
+
+drive_temp() {
+    local c g s t
+    c=$(cpu_max); g=$(gpu_max); s=$(smc_drive_max)
+    t=$c; [ "$g" -gt "$t" ] && t=$g; [ "$s" -gt "$t" ] && t=$s
+    echo "$c $g $s $t"
+}
+
+# ------------------------------------------------------------------- fans ----
+fan_ids() {
+    local f n
+    for f in "$SMC"/fan*_min; do
+        [ -e "$f" ] || continue
+        n=${f##*/fan}; echo "${n%_min}"
+    done
+    return 0
+}
+
+fan_max_rpm() {
+    local id v m=0
+    for id in $(fan_ids); do
+        v=$(rd "$SMC/fan${id}_max"); isnum "$v" && [ "$v" -gt "$m" ] && m=$v
+    done
+    echo "$m"
+}
+
+fan_out_attr() {   # older kernels: fanN_output ; 7.x hwmon_info applesmc: fanN_target
+    if [ -e "$SMC/fan${1}_output" ]; then echo "$SMC/fan${1}_output"; else echo "$SMC/fan${1}_target"; fi
+}
+has_manual_attr() { [ -e "$SMC/fan$(fan_ids | head -n1)_manual" ]; }
+
+fan_set_auto() {   # hand the fan back to the SMC (only possible when fanN_manual exists)
+    local id
+    for id in $(fan_ids); do
+        [ -w "$SMC/fan${id}_manual" ] && echo 0 2>/dev/null > "$SMC/fan${id}_manual" || true
+    done
+}
+
+near() { local a=$1 b=$2; [ $(( a > b ? a - b : b - a )) -le 60 ]; }
+
+fan_apply() {   # $1 = target rpm; returns 1 if a 'min' write did not stick
+    local want=$1 id max w cur bad=0
+    for id in $(fan_ids); do
+        max=$(rd "$SMC/fan${id}_max"); isnum "$max" || max=$want
+        w=$want; [ "$w" -gt "$max" ] && w=$max
+        if [ "$ACTIVE_MODE" = manual ]; then
+            if [ -e "$SMC/fan${id}_manual" ]; then
+                [ "$(rd "$SMC/fan${id}_manual")" = 1 ] || echo 1 2>/dev/null > "$SMC/fan${id}_manual"
+            fi
+            local oa; oa=$(fan_out_attr "$id")
+            cur=$(rd "$oa")
+            isnum "$cur" && near "$cur" "$w" || echo "$w" 2>/dev/null > "$oa"
+        else
+            if [ -e "$SMC/fan${id}_manual" ]; then
+                [ "$(rd "$SMC/fan${id}_manual")" = 0 ] || echo 0 2>/dev/null > "$SMC/fan${id}_manual"
+            fi
+            cur=$(rd "$SMC/fan${id}_min")
+            if ! { isnum "$cur" && near "$cur" "$w"; }; then
+                echo "$w" 2>/dev/null > "$SMC/fan${id}_min"
+                cur=$(rd "$SMC/fan${id}_min")
+                isnum "$cur" && near "$cur" "$w" || bad=1
+            fi
+        fi
+    done
+    return "$bad"
+}
+
+fan_state() {
+    local id out=()
+    for id in $(fan_ids); do
+        out+=( "$(rd "$SMC/fan${id}_input")/$(rd "$SMC/fan${id}_min")/$(rd "$SMC/fan${id}_max")/m$(rd "$SMC/fan${id}_manual" || echo -)t$(rd "$(fan_out_attr "$id")")" )
+    done
+    echo "${out[*]:-none}"
+}
+
+fan_rpm() {
+    local id v m=0
+    for id in $(fan_ids); do
+        v=$(rd "$SMC/fan${id}_input"); isnum "$v" && [ "$v" -gt "$m" ] && m=$v
+    done
+    echo "$m"
+}
+
+curve_rpm() {
+    local t=$1 fmax=$2 r
+    [ "$fmax" -le "$FAN_FLOOR" ] && { echo "$fmax"; return; }
+    if   [ "$t" -le "$T_LOW" ];  then echo "$FAN_FLOOR"
+    elif [ "$t" -ge "$T_HIGH" ]; then echo "$fmax"
+    else
+        r=$(( FAN_FLOOR + (fmax - FAN_FLOOR) * (t - T_LOW) / (T_HIGH - T_LOW) ))
+        r=$(( (r + FAN_STEP - 1) / FAN_STEP * FAN_STEP ))
+        [ "$r" -gt "$fmax" ] && r=$fmax
+        echo "$r"
+    fi
+}
+
+# ------------------------------------------------------------ emergency ----
+dpm_state() {
+    local c out=()
+    for c in $(amd_cards); do out+=( "$(rd "$c/device/power_dpm_force_performance_level")" ); done
+    local IFS=,; echo "${out[*]:-none}"
+}
+
+set_dpm() {
+    local c
+    for c in $(amd_cards); do
+        [ -w "$c/device/power_dpm_force_performance_level" ] &&
+            echo "$1" 2>/dev/null > "$c/device/power_dpm_force_performance_level" || true
+    done
+}
+
+cap_cpu() {   # on | off
+    local f
+    if [ -w "$PSTATE/max_perf_pct" ]; then
+        { if [ "$1" = on ]; then echo "$EMERG_PERF_PCT"; else echo 100; fi > "$PSTATE/max_perf_pct"; } 2>/dev/null || true
+        return
+    fi
+    for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do
+        [ -w "$f/scaling_max_freq" ] || continue
+        { if [ "$1" = on ]; then rd "$f/cpuinfo_min_freq"; else rd "$f/cpuinfo_max_freq"; fi \
+            > "$f/scaling_max_freq"; } 2>/dev/null || true
+    done
+}
+
+# GPU emergency action. Measured on Tahiti/SI (amdgpu, kernel 7.3): forcing DPM
+# 'low' while a compute job is in flight collapses clocks mid-submission and
+# produced a 'ring gfx timeout' one second later. Default is therefore 'pause':
+# SIGSTOP the llama processes using the hot GPU (in-flight work finishes at full
+# clock, no new work is submitted), SIGCONT when it has cooled. 'dpm' keeps the
+# old behaviour; 'none' only maxes the fans.
+EMERG=0 EMERG_CPU=0 EMERG_GPU=0 EMERG_SINCE=0
+
+hot_gpu_pcis() {   # PCI addresses of AMD GPUs at/above GPU_EMERG
+    local c f v
+    for c in $(amd_cards); do
+        for f in "$c"/device/hwmon/hwmon*/temp1_input; do
+            v=$(rd "$f"); isnum "$v" || continue
+            [ $(( v / 1000 )) -ge "$GPU_EMERG" ] && basename "$(readlink -f "$c/device")"
+        done
+    done
+    return 0
+}
+
+gpu_user_pids() {   # $@ = PCI addresses → PIDs holding a DRM fd on them (fdinfo drm-pdev)
+    local pci f pid
+    for pci in "$@"; do
+        grep -ls "^drm-pdev:[[:space:]]*${pci}\$" /proc/[0-9]*/fdinfo/* 2>/dev/null | while read -r f; do
+            pid=${f#/proc/}; echo "${pid%%/*}"
+        done
+    done | sort -un
+}
+
+pause_gpu_users() {   # idempotent; called every interval while a GPU emergency is active
+    local pcis pid comm n=0
+    pcis=$(hot_gpu_pcis); [ -n "$pcis" ] || return 0
+    # shellcheck disable=SC2086
+    for pid in $(gpu_user_pids $pcis); do
+        comm=$(rd "/proc/$pid/comm") || continue
+        [[ "$comm" =~ $EMERG_PAUSE_COMM ]] || continue
+        grep -qx "$pid" "$PAUSED_FILE" 2>/dev/null && continue
+        if kill -STOP "$pid" 2>/dev/null; then
+            echo "$pid" >> "$PAUSED_FILE"; n=$(( n + 1 ))
+            slog crit "paused pid ${pid} (${comm}) on hot GPU ${pcis//$'\n'/,}"
+        fi
+    done
+    return 0
+}
+
+resume_paused() {
+    local pid
+    [ -f "$PAUSED_FILE" ] || return 0
+    while read -r pid; do
+        isnum "$pid" && kill -CONT "$pid" 2>/dev/null && slog warning "resumed pid ${pid}"
+    done < "$PAUSED_FILE"
+    rm -f "$PAUSED_FILE"
+}
+
+paused_count() { [ -f "$PAUSED_FILE" ] && grep -c . "$PAUSED_FILE" || echo 0; }
+
+enter_emergency() {   # $1 cpu $2 gpu $3 smc
+    EMERG=1; EMERG_SINCE=$SECONDS; EMERG_CPU=0; EMERG_GPU=0
+    local what=""
+    if [ "$1" -ge "$CPU_EMERG" ]; then EMERG_CPU=1; cap_cpu on; what="CPU capped"; fi
+    if [ "$2" -ge "$GPU_EMERG" ]; then
+        EMERG_GPU=1
+        case "$GPU_EMERG_ACTION" in
+            pause) pause_gpu_users; what="${what:+$what, }GPU users paused ($(paused_count))" ;;
+            dpm)   set_dpm low;     what="${what:+$what, }DPM low" ;;
+            *)     what="${what:+$what, }no GPU action" ;;
+        esac
+    fi
+    [ "$FAN_MODE" = off ] || fan_apply "$(fan_max_rpm)" || true
+    slog crit "EMERGENCY: cpu=$1C gpu=$2C smc=$3C — ${what}, fans max"
+}
+
+emergency_tick() {   # while active: keep pausing new GPU users (e.g. router respawns)
+    [ "$EMERG_GPU" -eq 1 ] && [ "$GPU_EMERG_ACTION" = pause ] && pause_gpu_users
+    return 0
+}
+
+leave_emergency() {
+    [ "$EMERG_CPU" -eq 1 ] && cap_cpu off
+    if [ "$EMERG_GPU" -eq 1 ]; then
+        case "$GPU_EMERG_ACTION" in
+            pause) resume_paused ;;
+            dpm)   set_dpm "$DPM_RESTORE" ;;
+        esac
+    fi
+    EMERG=0; EMERG_CPU=0; EMERG_GPU=0
+    slog warning "emergency cleared: cpu=$1C gpu=$2C smc=$3C"
+}
+
+# ------------------------------------------------------------------ log ----
+log_line() {
+    local sz
+    if [ -f "$LOG" ]; then
+        sz=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+        [ "$sz" -gt "$LOG_MAX_BYTES" ] && mv -f "$LOG" "$LOG.1"
+    fi
+    printf '%s\n' "$1" >> "$LOG"
+    sync "$LOG" 2>/dev/null || true
+}
+
+reading() {   # $1 cpu  $2 target-rpm
+    printf '%s cpu=%s gpu=%s %s hot=%s fan(in/min/max/manual,tgt)=%s tgt=%s mode=%s dpm=%s emerg=%s' \
+        "$(date '+%F %T')" "$1" "$(gpu_temps | tr ' ' ',')" "$(smc_watch)" "$(smc_hottest)" \
+        "$(fan_state)" "${2:--}" "$ACTIVE_MODE" "$(dpm_state)" "${EMERG}$( [ -f "$PAUSED_FILE" ] && echo "/paused:$(paused_count)")"
+}
+
+resolve_cpu_emerg() {
+    [ -n "$CPU_EMERG" ] && return
+    local hi cr; hi=$(coretemp_field max); cr=$(coretemp_field crit)
+    if [ "$hi" -gt 40 ]; then CPU_EMERG=$(( hi + 6 )); else CPU_EMERG=88; fi
+    [ "$cr" -gt 40 ] && [ "$CPU_EMERG" -gt $(( cr - 6 )) ] && CPU_EMERG=$(( cr - 6 ))
+}
+
+stop_fan_conflicts() {   # prints names of services it stopped
+    local u
+    for u in $FAN_CONFLICTS; do
+        if systemctl is-active --quiet "$u" 2>/dev/null; then
+            systemctl stop "$u" 2>/dev/null && echo "$u"
+        fi
+    done
+    return 0
+}
+
+need_root() { [ "$(id -u)" -eq 0 ] || { echo "$0 $1 must run as root" >&2; exit 1; }; }
+
+# ----------------------------------------------------------------- modes ----
+mode_read_max() { set -- $(drive_temp); echo "$4"; }
+
+mode_status() {
+    local f id
+    resolve_cpu_emerg
+    set -- $(drive_temp)
+    echo "$(reading "$1")"
+    echo "drive: cpu=$1 gpu=$2 smc_drive=$3 → $4C | curve ${T_LOW}-${T_HIGH}C floor ${FAN_FLOOR} | emerg gpu>=${GPU_EMERG} cpu>=${CPU_EMERG}"
+    if [ -e "$SMC/fan1_input" ] || [ -e "$SMC/temp1_input" ]; then
+        echo "--- applesmc fans ($SMC) ---"
+        for id in $(fan_ids); do
+            printf 'fan%s %-6s input=%s min=%s max=%s manual=%s target/output=%s\n' "$id" \
+                "$(rd "$SMC/fan${id}_label")" "$(rd "$SMC/fan${id}_input")" "$(rd "$SMC/fan${id}_min")" \
+                "$(rd "$SMC/fan${id}_max")" "$(rd "$SMC/fan${id}_manual" || echo absent)" "$(rd "$(fan_out_attr "$id")")"
+        done
+        echo "--- applesmc temps (valid only, hottest first) ---"
+        for f in "$SMC"/temp*_input; do
+            local v; v=$(rd "$f"); isnum "$v" || continue
+            [ "$v" -le 0 ] || [ "$v" -ge 127000 ] && continue
+            printf '%s %s\n' "$(rd "${f%_input}_label")" "$(( v / 1000 ))"
+        done | sort -k2 -n -r | column -t 2>/dev/null || true
+    else
+        echo "applesmc not loaded (modprobe applesmc)"
+    fi
+}
+
+mode_selftest() {
+    need_root --selftest
+    modprobe applesmc 2>/dev/null || true
+    SMC=$(smc_dir); smc_index; echo "applesmc: $SMC"
+    [ -n "$(fan_ids)" ] || { echo "FAIL: no applesmc fans"; exit 1; }
+    if systemctl is-active --quiet trashcan-thermal.service 2>/dev/null; then
+        echo "Stopping trashcan-thermal.service for the test (restarted after)..."
+        systemctl stop trashcan-thermal.service; local restart=1
+    fi
+    local stopped; stopped=$(stop_fan_conflicts)
+    [ -n "$stopped" ] && echo "Stopped for the test (restarted after): $stopped"
+    local fmax base rpm i ok_min=0 ok_man=0
+    fmax=$(fan_max_rpm); base=$(fan_rpm)
+    trap 'fan_set_auto; for id in $(fan_ids); do echo '"$FAN_FLOOR"' 2>/dev/null > "$SMC/fan${id}_min"; done' EXIT
+    echo "baseline rpm=${base} max=${fmax}  $(fan_state)"
+
+    echo "[1/2] SMC auto mode, fan_min=${fmax} ..."
+    ACTIVE_MODE=min
+    if fan_apply "$fmax"; then echo "      min write read back OK"; else echo "      min write did NOT stick"; fi
+    for i in $(seq 1 10); do sleep 2; rpm=$(fan_rpm); printf '      t=%2ss rpm=%s\n' $((i*2)) "$rpm"; done
+    [ "$rpm" -ge $(( fmax * 85 / 100 )) ] && ok_min=1
+
+    if [ "$ok_min" -eq 1 ]; then
+        echo "[2/2] skipped — min mode works (SMC keeps automatic control; preferred)"
+    elif ! has_manual_attr; then
+        echo "[2/2] skipped — no fanN_manual on this kernel, so a target write has no"
+        echo "      verified path back to SMC auto. Not testing target mode."
+    else
+        echo "[2/2] manual mode, target=${fmax} ..."
+        fan_set_auto; for id in $(fan_ids); do echo "$FAN_FLOOR" 2>/dev/null > "$SMC/fan${id}_min"; done
+        sleep 6
+        ACTIVE_MODE=manual; fan_apply "$fmax" || true
+        for i in $(seq 1 10); do sleep 2; rpm=$(fan_rpm); printf '      t=%2ss rpm=%s\n' $((i*2)) "$rpm"; done
+        [ "$rpm" -ge $(( fmax * 85 / 100 )) ] && ok_man=1
+    fi
+
+    echo
+    if   [ "$ok_min" -eq 1 ]; then echo "RESULT: FAN_MODE=min works (preferred)."
+    elif [ "$ok_man" -eq 1 ]; then echo "RESULT: only manual works → set FAN_MODE=manual in /etc/default/trashcan-thermal.local"
+    else echo "RESULT: fan did not reach 85% of max in either mode — check fan/SMC hardware."; fi
+    fan_set_auto; for id in $(fan_ids); do echo "$FAN_FLOOR" 2>/dev/null > "$SMC/fan${id}_min"; done
+    trap - EXIT
+    [ "${restart:-0}" -eq 1 ] && systemctl start trashcan-thermal.service
+    local u; for u in $stopped; do systemctl start "$u" 2>/dev/null || true; done
+    return 0
+}
+
+mode_daemon() {
+    need_root --daemon
+    modprobe applesmc 2>/dev/null || true
+    modprobe coretemp 2>/dev/null || true
+    SMC=$(smc_dir); smc_index
+    mkdir -p "$(dirname "$LOG")"
+    resolve_cpu_emerg
+    local cpu_clear=$(( CPU_EMERG - CPU_CLEAR_DELTA ))
+    local fmax; fmax=$(fan_max_rpm)
+    if [ "$FAN_MODE" = off ]; then
+        fmax=0
+        slog notice "FAN_MODE=off — fan left to SMC/other daemon; emergency demotion + logging only"
+    else
+        local stopped; stopped=$(stop_fan_conflicts)
+        [ -n "$stopped" ] && slog warning "stopped conflicting fan daemon(s): ${stopped} — disable them or set FAN_MODE=off"
+        [ "$fmax" -gt 0 ] || slog warning "no applesmc fans — fan curve disabled, emergency demotion active"
+    fi
+
+    cleanup() {
+        [ "$FAN_MODE" = off ] || fan_set_auto
+        local id
+        [ "$FAN_MODE" = off ] || for id in $(fan_ids); do echo "$FAN_FLOOR" 2>/dev/null > "$SMC/fan${id}_min" || true; done
+        [ "$EMERG" -eq 1 ] && leave_emergency "-" "-" "-"
+        resume_paused
+        log_line "$(date '+%F %T') daemon stopped (fans returned to SMC auto, paused processes resumed)"
+        exit 0
+    }
+    trap cleanup TERM INT
+
+    # a previous instance may have died with processes still stopped
+    [ -f "$PAUSED_FILE" ] && { slog warning "resuming processes left paused by a previous instance"; resume_paused; }
+    log_line "$(date '+%F %T') daemon start gpu_action=${GPU_EMERG_ACTION} boot=$(rd /proc/sys/kernel/random/boot_id) mode=${FAN_MODE} floor=${FAN_FLOOR} curve=${T_LOW}-${T_HIGH}C fanmax=${fmax} gpu_emerg=${GPU_EMERG} cpu_emerg=${CPU_EMERG} drive_smc='${SMC_DRIVE_SENSORS}' dpm_restore=${DPM_RESTORE}"
+
+    local c g s t tgt want lag=0 rpm floor_now=0 down_for=0
+    while :; do
+        set -- $(drive_temp); c=$1; g=$2; s=$3; t=$4
+        tgt="-"
+
+        if [ "$EMERG" -eq 0 ]; then
+            if [ "$g" -ge "$GPU_EMERG" ] || [ "$c" -ge "$CPU_EMERG" ]; then
+                enter_emergency "$c" "$g" "$s"
+            elif [ "$fmax" -gt 0 ]; then
+                tgt=$(curve_rpm "$t" "$fmax")
+                # rise immediately, fall only after FAN_HOLD s (no hunting on 1 °C jitter)
+                if [ "$tgt" -ge "$floor_now" ]; then
+                    want=$tgt; down_for=0
+                else
+                    down_for=$(( down_for + INTERVAL ))
+                    if [ "$down_for" -ge "$FAN_HOLD" ]; then want=$tgt; down_for=0; else want=$floor_now; fi
+                fi
+                floor_now=$want
+                if fan_apply "$want"; then MIN_MISS=0
+                else
+                    MIN_MISS=$(( MIN_MISS + 1 ))
+                    if [ "$MIN_MISS" -ge 3 ] && [ "$ACTIVE_MODE" = min ]; then
+                        if [ "$FAN_ALLOW_MANUAL" = 1 ] && has_manual_attr; then
+                            ACTIVE_MODE=manual
+                            slog crit "fan_min writes not sticking — switching to MANUAL fan control"
+                        else
+                            slog crit "fan_min writes not sticking; manual fallback unavailable/disabled — fan left to SMC"
+                        fi
+                    fi
+                fi
+            fi
+        else
+            emergency_tick
+            if [ $(( SECONDS - EMERG_SINCE )) -ge "$EMERG_MIN_HOLD" ] &&
+               [ "$g" -le "$GPU_CLEAR" ] && [ "$c" -le "$cpu_clear" ]; then
+                leave_emergency "$c" "$g" "$s"
+                floor_now=$fmax; down_for=0     # step the fan down via the hold logic
+            fi
+        fi
+
+        # fan-response check: target ≥ 1.5× floor but rpm < 70% of it for ~30 s
+        if isnum "$tgt" && [ "$tgt" -ge $(( FAN_FLOOR * 3 / 2 )) ]; then
+            rpm=$(fan_rpm)
+            if [ "$rpm" -lt $(( tgt * 70 / 100 )) ]; then lag=$(( lag + INTERVAL )); else lag=0; fi
+            [ "$lag" -eq 30 ] && slog crit "fan not following target: rpm=${rpm} target=${tgt} mode=${ACTIVE_MODE}"
+        else
+            lag=0
+        fi
+
+        log_line "$(reading "$c" "$tgt")"
+        sleep "$INTERVAL" & wait $!
+    done
+}
+
+smc_index   # after all function definitions (rd)
+
+case "${1:---status}" in
+    --daemon)   mode_daemon ;;
+    --selftest) mode_selftest ;;
+    --read-max) mode_read_max ;;
+    --status)   mode_status ;;
+    -h|--help)  sed -n '2,30p' "$0" ;;
+    *) echo "usage: $0 --daemon|--selftest|--read-max|--status" >&2; exit 1 ;;
+esac

@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# trashcan-mode — switch the MacPro6,1 between AI node and desktop   (rev 2)
+#
+#   trashcan-mode ai              stop the display manager, (re)start the router
+#   trashcan-mode desktop         stop the router, start the display manager
+#   trashcan-mode restart         restart the router without bringing the desktop back
+#   trashcan-mode status          current mode, boot mode, coupling, GPU VRAM use
+#   trashcan-mode boot ai         boot headless with the router  (multi-user.target)
+#   trashcan-mode boot desktop    boot to the desktop, router manual (graphical.target)
+#
+# Switches run as a transient systemd unit (systemd-run), outside your login
+# session: stopping GDM ends the GNOME session, and anything running inside it —
+# a terminal, this script — would otherwise be killed mid-switch.
+#
+# Coupling (restore-trashcan.sh --headless-ai) adds to trashcan-llama.service:
+#   Conflicts=/After= on the display manager  → any router start stops GDM first
+#   ExecStopPost=+trashcan-mode --on-llama-stop → a deliberate router stop brings
+#     GDM back, except during shutdown, crashes (SERVICE_RESULT≠success), or a
+#     switch/restart issued by this tool (marker file below).
+# Use 'trashcan-mode restart', not 'systemctl restart', while in AI mode.
+# ==============================================================================
+set -uo pipefail
+
+LLAMA=trashcan-llama.service
+MARKER=/run/trashcan-mode.switching
+DM=$(systemctl show -p Id --value display-manager.service 2>/dev/null)
+[ -n "$DM" ] && [ "$DM" != "display-manager.service" ] || DM=gdm.service
+
+need_root() { [ "$(id -u)" -eq 0 ] || exec sudo -- "$0" "$@"; }
+
+coupled() { systemctl show -p Conflicts --value "$LLAMA" 2>/dev/null | grep -qw "$DM"; }
+
+vram() {
+    local c pci used total
+    for c in /sys/class/drm/card[0-9]; do
+        [ "$(cat "$c/device/vendor" 2>/dev/null)" = 0x1002 ] || continue
+        pci=$(basename "$(readlink -f "$c/device")")
+        used=$(cat "$c/device/mem_info_vram_used" 2>/dev/null || echo 0)
+        total=$(cat "$c/device/mem_info_vram_total" 2>/dev/null || echo 0)
+        printf '  %s %s  VRAM %5d / %5d MiB\n' "${c##*/}" "$pci" $(( used >> 20 )) $(( total >> 20 ))
+    done
+}
+
+wait_inactive() {   # $1 unit, $2 timeout s
+    local i
+    for (( i = 0; i < ${2:-30}; i++ )); do
+        systemctl is-active --quiet "$1" || return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Launch an internal --do-* action as a transient unit and report its output.
+detach() {
+    local action=$1 unit rc=0
+    unit="trashcan-mode-$(date +%s)"
+    echo "[+] Running '${action}' as ${unit} (outside your login session)..."
+    systemd-run --quiet --collect --wait --unit="$unit" \
+        -p StandardOutput=journal -p StandardError=journal \
+        /usr/local/bin/trashcan-mode "--do-${action}" || rc=$?
+    # If this terminal lived in the GNOME session it is gone by now; the switch
+    # itself completed in the transient unit regardless.
+    journalctl -q --no-pager -o cat -u "$unit" 2>/dev/null | tail -n 20
+    return "$rc"
+}
+
+do_ai() {
+    trap 'rm -f "$MARKER"' EXIT
+    touch "$MARKER"
+    if systemctl is-active --quiet "$DM"; then
+        echo "[+] Stopping ${DM}"
+        systemctl stop "$DM"
+        wait_inactive "$DM" 30 || { echo "[-] ${DM} did not stop"; exit 1; }
+    fi
+    echo "[+] (Re)starting ${LLAMA} with the display GPU's VRAM free"
+    systemctl stop "$LLAMA" 2>/dev/null; wait_inactive "$LLAMA" 30
+    systemctl start "$LLAMA" || { echo "[-] router failed: journalctl -u ${LLAMA}"; exit 1; }
+    coupled || echo "[!] coupling NOT installed: router stop will not bring the desktop back, boot mode unchanged"
+    echo "[+] AI mode active"; vram
+}
+
+do_desktop() {
+    trap 'rm -f "$MARKER"' EXIT
+    touch "$MARKER"
+    if systemctl is-active --quiet "$LLAMA"; then
+        echo "[+] Stopping ${LLAMA}"
+        systemctl stop "$LLAMA"; wait_inactive "$LLAMA" 30
+    fi
+    rm -f "$MARKER"
+    echo "[+] Starting ${DM}"
+    systemctl start "$DM" && echo "[+] Desktop mode active"
+}
+
+do_restart() {
+    trap 'rm -f "$MARKER"' EXIT
+    touch "$MARKER"
+    systemctl stop "$LLAMA"; wait_inactive "$LLAMA" 30
+    systemctl start "$LLAMA" && echo "[+] router restarted"
+}
+
+case "${1:-status}" in
+    ai|desktop|restart)
+        need_root "$@"
+        detach "$1"
+        ;;
+    --do-ai)      do_ai ;;
+    --do-desktop) do_desktop ;;
+    --do-restart) do_restart ;;
+    boot)
+        need_root "$@"
+        case "${2:-}" in
+            ai)
+                coupled || echo "[!] coupling not installed — run restore-trashcan.sh --enable-server-service --headless-ai"
+                systemctl set-default multi-user.target
+                systemctl enable "$LLAMA" >/dev/null
+                echo "[+] Boot mode: AI (headless, router at boot). Desktop on demand: trashcan-mode desktop"
+                ;;
+            desktop)
+                systemctl set-default graphical.target
+                systemctl disable "$LLAMA" >/dev/null 2>&1 || true
+                echo "[+] Boot mode: desktop. Router on demand: trashcan-mode ai"
+                ;;
+            *) echo "usage: $0 boot ai|desktop"; exit 1 ;;
+        esac
+        ;;
+    --on-llama-stop)
+        # ExecStopPost=+ (root). systemd provides SERVICE_RESULT.
+        [ -e "$MARKER" ] && exit 0                       # our own switch/restart
+        case "$(systemctl is-system-running 2>/dev/null || true)" in
+            stopping|offline) exit 0 ;;                  # shutdown/reboot
+        esac
+        [ "${SERVICE_RESULT:-}" = "success" ] || exit 0  # crash → Restart= handles it
+        systemctl --no-block start "$DM" 2>/dev/null || true
+        exit 0
+        ;;
+    status)
+        printf 'router:          %s\n' "$(systemctl is-active "$LLAMA" 2>/dev/null)"
+        printf 'display manager: %s (%s)\n' "$(systemctl is-active "$DM" 2>/dev/null)" "$DM"
+        printf 'boot target:     %s   router at boot: %s\n' \
+            "$(systemctl get-default 2>/dev/null)" "$(systemctl is-enabled "$LLAMA" 2>/dev/null)"
+        if coupled; then echo "coupling:        installed (router ⟷ ${DM})"
+        else echo "coupling:        NOT installed (run restore-trashcan.sh --enable-server-service --headless-ai)"; fi
+        echo "GPUs:"; vram
+        ;;
+    *) sed -n '2,24p' "$0"; exit 1 ;;
+esac

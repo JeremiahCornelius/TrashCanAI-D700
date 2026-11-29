@@ -1,8 +1,21 @@
 #!/usr/bin/env python3
 """
 TrashCan-Top: Real-time Terminal Dashboard for 2013 Mac Pro AI Server
-Monitors Xeon 12C/24T CPU, 64GB Quad-Channel RAM, Dual AMD FirePro D500 GPUs (with live GPU load %),
-system/component power draw (Intel RAPL + Apple SMC), and active llama.cpp processes.
+Monitors the Xeon CPU, system RAM, both AMD FirePro GPUs (D300/D500/D700, detected),
+system/component power draw (Intel RAPL + Apple SMC), the trashcan-thermal governor,
+AI/desktop mode, and active llama.cpp processes.
+
+Changes vs upstream (rev D700-1):
+  * GPU model, VRAM size and Vulkan index are detected (lspci subsystem, sysfs,
+    vulkaninfo pciBus) instead of hard-coded "D500 / 3 GB / Vulkan<card order>".
+    On MacPro6,1 Vulkan0 is often card1 — panels are now ordered and labelled by
+    Vulkan index, with the DRM card and PCI address shown.
+  * Offload line describes the real placement: single GPU (Vulkan<main-gpu>),
+    layer split with ratio, hybrid partial offload, or pure CPU — and shows
+    GGML_VK_VISIBLE_DEVICES / GGML_VK_MAX_NODES_PER_SUBMIT from the process env.
+  * New Thermal & Mode panel: fan rpm/floor/max (applesmc hwmon), governor state,
+    emergency/paused processes, hottest SMC sensor, AI vs desktop mode.
+  * radeontop buses, router port, RAM size and SMC key directory are discovered.
 """
 
 import argparse
@@ -28,7 +41,40 @@ from rich.text import Text
 
 console = Console()
 
-SMC_DIR = "/sys/devices/platform/applesmc.768"
+DRM_GLOB = "/sys/class/drm/card[0-9]"
+THERMAL_LOG = "/var/log/trashcan-thermal.log"
+PAUSED_FILE = "/run/trashcan-thermal.paused"
+
+
+def _find_smc_dir():
+    """applesmc key_at_index/fan attributes live in the platform dir (older kernels)
+    or under its hwmon child (kernel 7.x hwmon_info). Return the first that has them."""
+    cands = sorted(glob.glob("/sys/devices/platform/applesmc.*"))
+    cands += sorted(glob.glob("/sys/devices/platform/applesmc.*/hwmon/hwmon*"))
+    for c in cands:
+        if os.path.exists(os.path.join(c, "key_count")):
+            return c
+    return cands[0] if cands else "/sys/devices/platform/applesmc.768"
+
+
+def _find_smc_hwmon():
+    """Directory holding applesmc fan*/temp* attributes."""
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        try:
+            with open(os.path.join(h, "name")) as f:
+                if f.read().strip() != "applesmc":
+                    continue
+        except OSError:
+            continue
+        real = os.path.realpath(h)
+        for d in (real, os.path.join(real, "device")):
+            if os.path.exists(os.path.join(d, "fan1_input")) or os.path.exists(os.path.join(d, "temp1_input")):
+                return os.path.realpath(d)
+    return None
+
+
+SMC_DIR = _find_smc_dir()
+SMC_HWMON = _find_smc_hwmon()
 RAPL_GLOB = "/sys/class/powercap/intel-rapl:*"
 PSU_MAX_WATTS = 450.0
 WALL_IDLE_BASELINE_WATTS = 120.0
@@ -44,8 +90,8 @@ SMC_GPU0_KEYS = ("PG0R", "PG0C", "PD0R")
 SMC_GPU1_KEYS = ("PG1R", "PG1C", "PD1R")
 SMC_MEM_KEYS = ("PM0R", "PMVR", "PMTR")
 
-# Background GPU load tracker via radeontop
-gpu_load_data = {"02": 0.0, "06": 0.0}
+# Background GPU load tracker via radeontop (buses filled in from detected GPUs)
+gpu_load_data = {}
 stop_gpu_threads = False
 _gpu_threads_started = False
 
@@ -76,7 +122,9 @@ def start_gpu_threads():
     if _gpu_threads_started:
         return
     _gpu_threads_started = True
-    for bus_id in ("02", "06"):
+    buses = [g["bus"] for g in _static_gpu_table()] or ["02", "06"]
+    for bus_id in buses:
+        gpu_load_data.setdefault(bus_id, 0.0)
         t = threading.Thread(target=radeontop_worker, args=(bus_id,), daemon=True)
         t.start()
 
@@ -414,41 +462,97 @@ def get_ram_info():
         "swap_total_gb": sm.total / (1024**3),
     }
 
+def _read(path, default=None):
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+# Tahiti/Pitcairn device IDs used in MacPro6,1 (fallback when lspci has no subsystem name)
+_FIREPRO_BY_DEVICE = {"0x6798": "FirePro D700", "0x679e": "FirePro D500",
+                      "0x6810": "FirePro D300", "0x6819": "FirePro D300"}
+
+
+def _gpu_model_name(pci_full, device_id):
+    """'FirePro D700' from lspci's subsystem device name; device-ID fallback."""
+    try:
+        out = subprocess.run(["lspci", "-vmm", "-s", pci_full], capture_output=True,
+                             text=True, timeout=2).stdout
+        m = re.search(r"^SDevice:\s*(.+)$", out, re.M)
+        if m:
+            name = m.group(1).strip()
+            mm = re.search(r"(FirePro\s+D\d00)", name)
+            return mm.group(1) if mm else name
+    except Exception:
+        pass
+    return _FIREPRO_BY_DEVICE.get(device_id, "AMD Radeon (Tahiti)")
+
+
+def _vulkan_bus_order():
+    """PCI bus numbers in Vulkan enumeration order (vulkaninfo pciBus), e.g. [6, 2]."""
+    try:
+        out = subprocess.run(["vulkaninfo"], capture_output=True, text=True, timeout=10).stdout
+        return [int(x) for x in re.findall(r"^\s*pciBus\s*=\s*(\d+)", out, re.M)]
+    except Exception:
+        return []
+
+
+def _has_display(card):
+    for st in glob.glob(card + "-*/status"):
+        if _read(st) == "connected":
+            return True
+    return False
+
+
+_STATIC_GPUS = None
+
+
+def _static_gpu_table():
+    """Per-GPU facts that do not change at runtime; computed once."""
+    global _STATIC_GPUS
+    if _STATIC_GPUS is not None:
+        return _STATIC_GPUS
+    order = _vulkan_bus_order()
+    table = []
+    for card in sorted(glob.glob(DRM_GLOB)):
+        dev = os.path.join(card, "device")
+        if _read(os.path.join(dev, "vendor")) != "0x1002":
+            continue
+        pci_full = os.path.basename(os.path.realpath(dev))         # 0000:06:00.0
+        pci = pci_full.replace("0000:", "")
+        bus = pci.split(":")[0]
+        vk = order.index(int(bus, 16)) if int(bus, 16) in order else None
+        table.append({
+            "id": os.path.basename(card),
+            "card": card,
+            "pci": pci,
+            "pci_full": pci_full,
+            "bus": bus,
+            "vk": vk,
+            "name": _gpu_model_name(pci_full, _read(os.path.join(dev, "device"), "")),
+            "display": _has_display(card),
+        })
+    # Present in Vulkan order when known (Vulkan0 first), else DRM order
+    table.sort(key=lambda g: (g["vk"] is None, g["vk"] if g["vk"] is not None else 99, g["id"]))
+    _STATIC_GPUS = table
+    return table
+
+
 def get_gpu_info():
-    """Reads sysfs stats and live radeontop load for AMD FirePro D500 GPUs."""
+    """Reads sysfs stats and live radeontop load for the AMD FirePro GPUs (Vulkan order)."""
     gpus = []
-    card_paths = sorted(glob.glob("/sys/class/drm/card[0-9]"))
-    for card in card_paths:
+    for st in _static_gpu_table():
+        card = st["card"]
         device_dir = os.path.join(card, "device")
-        vendor_file = os.path.join(device_dir, "vendor")
-        if not os.path.exists(vendor_file):
-            continue
-        try:
-            with open(vendor_file, "r") as f:
-                if f.read().strip() != "0x1002":
-                    continue
-        except Exception:
-            continue
+        gpu_id = st["id"]
+        pci_slot = st["pci"]
+        bus_hex = st["bus"]
 
-        gpu_id = os.path.basename(card)
-        pci_slot = "Unknown"
-        bus_hex = "02"
-        try:
-            uevent = os.path.join(device_dir, "uevent")
-            if os.path.exists(uevent):
-                with open(uevent, "r") as f:
-                    for line in f:
-                        if line.startswith("PCI_SLOT_NAME="):
-                            raw_pci = line.split("=")[1].strip()
-                            pci_slot = raw_pci.replace("0000:", "")
-                            # extract bus e.g. "02" or "06"
-                            bus_hex = pci_slot.split(":")[0]
-        except Exception:
-            pass
-
-        # VRAM
+        # VRAM (total from sysfs: 6144 MiB on D700, 3072 on D500, 2048 on D300)
         vram_used_mb = 0.0
-        vram_total_mb = 3072.0
+        vram_total_mb = 0.0
         used_f = os.path.join(device_dir, "mem_info_vram_used")
         tot_f = os.path.join(device_dir, "mem_info_vram_total")
         try:
@@ -490,8 +594,12 @@ def get_gpu_info():
         gpus.append({
             "id": gpu_id,
             "pci": pci_slot,
+            "pci_full": st["pci_full"],
             "bus": bus_hex,
-            "name": "AMD FirePro D500",
+            "vk": st["vk"],
+            "display": st["display"],
+            "dpm": _read(os.path.join(device_dir, "power_dpm_force_performance_level"), "?"),
+            "name": st["name"],
             "vram_used_mb": vram_used_mb,
             "vram_total_mb": vram_total_mb,
             "vram_pct": vram_pct,
@@ -528,7 +636,14 @@ def parse_proc_details(proc):
     slots = _extract_flag(cmd, "-np", "--parallel", default="1")
     port = _extract_flag(cmd, "--port", default="8080")
     fa = _extract_flag(cmd, "-fa", "--flash-attn")
+    mg = _extract_flag(cmd, "-mg", "--main-gpu", default="0")
+    dev = _extract_flag(cmd, "-dev", "--device")
     preset = _extract_flag(cmd, "--models-preset", "--models-dir")
+    env = {}
+    try:
+        env = proc.environ()   # same user or root; AccessDenied otherwise
+    except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+        pass
 
     base_model = os.path.basename(model_path) if model_path else None
     if alias and base_model:
@@ -559,6 +674,10 @@ def parse_proc_details(proc):
         "slots": slots,
         "port": port,
         "fa": fa,
+        "mg": mg,
+        "dev": dev,
+        "vk_visible": env.get("GGML_VK_VISIBLE_DEVICES"),
+        "vk_nodes": env.get("GGML_VK_MAX_NODES_PER_SUBMIT"),
         "cmdline": cmd_str,
     }
 
@@ -631,6 +750,110 @@ def get_all_llama_processes():
         "cli": cli_proc,
         "server": server_proc,
     }
+
+def describe_placement(p, gpus):
+    """Human description of where a llama.cpp process puts the model."""
+    ngl = str(p.get("ngl") or "99")
+    split = (p.get("split") or "layer").lower()
+    vis = p.get("vk_visible")
+    try:
+        n_vis = len([x for x in vis.split(",") if x.strip() != ""]) if vis is not None else len(gpus)
+    except Exception:
+        n_vis = len(gpus)
+
+    def vk_label(idx):
+        # with GGML_VK_VISIBLE_DEVICES the process-local index maps to the listed global one
+        try:
+            if vis:
+                idx = int(vis.split(",")[int(idx)])
+        except (ValueError, IndexError):
+            pass
+        g = next((g for g in gpus if g.get("vk") == int(idx)), None)
+        return f"Vulkan{idx}" + (f" ({g['id']})" if g else "")   # () not []: [] is rich markup
+
+    if ngl == "0":
+        where = "[bold magenta]Pure CPU[/] (0 GPU layers)"
+    else:
+        full = ngl in ("99", "999", "-1", "all")
+        layers = "all layers" if full else f"{ngl} layers"
+        if split == "none" or n_vis <= 1:
+            mg = p.get("mg") or "0"
+            gpu_part = f"single GPU {vk_label(0 if n_vis <= 1 else mg)}"
+        else:
+            gpu_part = f"{split} split ({p.get('ts') or '1,1'}) over {n_vis} GPUs"
+        where = f"[bold magenta]{layers}[/] on {gpu_part}" + ("" if full else " + [bold cyan]CPU[/] [dim](hybrid)[/]")
+    where = where.rstrip()
+
+    extras = []
+    if p.get("fa"):
+        extras.append(f"FA: [bold green]{p['fa']}[/]")
+    if vis is not None:
+        extras.append(f"[dim]VK_VISIBLE={vis}[/]")
+    if p.get("vk_nodes"):
+        extras.append(f"[dim]nodes/submit={p['vk_nodes']}[/]")
+    return where + ("  |  " + " | ".join(extras) if extras else "")
+
+
+def get_thermal_info():
+    """Fan registers (applesmc hwmon), governor/emergency state, mode."""
+    info = {"fan_rpm": None, "fan_min": None, "fan_max": None, "fan_tgt": None,
+            "governor": None, "emerg": None, "hot": None, "paused": 0,
+            "mode": None, "log_age": None}
+    if SMC_HWMON:
+        info["fan_rpm"] = _read(os.path.join(SMC_HWMON, "fan1_input"))
+        info["fan_min"] = _read(os.path.join(SMC_HWMON, "fan1_min"))
+        info["fan_max"] = _read(os.path.join(SMC_HWMON, "fan1_max"))
+        info["fan_tgt"] = _read(os.path.join(SMC_HWMON, "fan1_target")) or _read(os.path.join(SMC_HWMON, "fan1_output"))
+    try:
+        r = subprocess.run(["systemctl", "is-active", "trashcan-thermal"], capture_output=True, text=True, timeout=1)
+        info["governor"] = r.stdout.strip() or "unknown"
+        dm = subprocess.run(["systemctl", "is-active", "display-manager"], capture_output=True, text=True, timeout=1).stdout.strip()
+        rt = subprocess.run(["systemctl", "is-active", "trashcan-llama"], capture_output=True, text=True, timeout=1).stdout.strip()
+        if dm == "active":
+            info["mode"] = "desktop" + (" + router" if rt == "active" else "")
+        else:
+            info["mode"] = "AI (headless)" if rt == "active" else "headless, router stopped"
+    except Exception:
+        pass
+    try:
+        with open(THERMAL_LOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 2048))
+            last = f.read().decode(errors="ignore").strip().splitlines()[-1]
+        info["log_age"] = time.time() - os.path.getmtime(THERMAL_LOG)
+        m = re.search(r"emerg=(\S+)", last)
+        info["emerg"] = m.group(1) if m else None
+        m = re.search(r"hot=(\S+)", last)
+        info["hot"] = m.group(1) if m else None
+    except Exception:
+        pass
+    try:
+        with open(PAUSED_FILE) as f:
+            info["paused"] = len([l for l in f if l.strip()])
+    except OSError:
+        pass
+    return info
+
+
+def _render_thermal_panel(t):
+    fan = "[dim]n/a[/]"
+    if t["fan_rpm"]:
+        fan = f"[bold cyan]{t['fan_rpm']} rpm[/] [dim](floor {t['fan_min']} / max {t['fan_max']}, SMC target {t['fan_tgt']})[/]"
+    gov = t["governor"] or "?"
+    gcol = "green" if gov == "active" else "red"
+    emerg = t["emerg"] or "?"
+    ecol = "green" if emerg.startswith("0") else "bold red"
+    stale = ""
+    if t["log_age"] is not None and t["log_age"] > 15:
+        stale = f"  [bold red](log stale {t['log_age']:.0f}s)[/]"
+    paused = f"  |  [bold red]{t['paused']} process(es) PAUSED[/]" if t["paused"] else ""
+    line1 = f"[bold yellow]Fan:[/]   {fan}  |  [bold yellow]Hottest SMC:[/] {t['hot'] or '?'}"
+    line2 = (f"[bold yellow]Governor:[/] [{gcol}]{gov}[/]  |  Emergency: [{ecol}]{emerg}[/]{paused}{stale}"
+             f"  |  [bold yellow]Mode:[/] [bold white]{t['mode'] or '?'}[/]")
+    style = "red" if (t["paused"] or not emerg.startswith("0")) else "white"
+    return Panel(Text.from_markup(f"{line1}\n{line2}"), title="[bold yellow]🌡  THERMAL GOVERNOR & MODE[/]",
+                 box=box.ROUNDED, style=style)
+
 
 def bar(pct, width=14, color="cyan"):
     """Renders a styled Unicode progress bar."""
@@ -705,9 +928,12 @@ def render_dashboard(power_monitor=None):
     gpus = get_gpu_info()
     llama_procs = get_all_llama_processes()
 
-    # 1. Header
+    # 1. Header (GPU model from detection)
+    names = sorted({g["name"] for g in gpus})
+    gpu_desc = (f"{'Dual' if len(gpus) == 2 else len(gpus)} AMD {names[0]}" if len(names) == 1
+                else " + ".join(names)) if gpus else "no AMD GPU detected"
     header = Panel(
-        Text.from_markup("[bold black on bright_yellow] 🗑️  TRASHCAN-AI [/]  [bold white]Mac Pro 2013 (MacPro6,1) // Dual AMD FirePro D500 AI Workstation[/]"),
+        Text.from_markup(f"[bold black on bright_yellow] 🗑️  TRASHCAN-AI [/]  [bold white]Mac Pro 2013 (MacPro6,1) // {gpu_desc} AI Workstation[/]"),
         box=box.ROUNDED,
         style="yellow"
     )
@@ -723,7 +949,7 @@ def render_dashboard(power_monitor=None):
 
     ram_color = "green" if ram["pct"] < 70 else ("yellow" if ram["pct"] < 85 else "red")
     ram_text = Text.from_markup(
-        f"[bold cyan]Pool:[/] 64 GB Quad-Channel DDR3\n"
+        f"[bold cyan]Pool:[/] {round(ram['total_gb'] / 4) * 4:.0f} GB DDR3 ECC\n"
         f"[bold cyan]Used:[/] {bar(ram['pct'], 14, ram_color)} [{ram_color}]{ram['pct']:5.1f}%[/]\n"
         f"[bold cyan]Mem:[/]  [bold cyan]{ram['used_gb']:.1f} GB[/] / [white]{ram['total_gb']:.1f} GB[/] [dim]({ram['avail_gb']:.1f}G free)[/]\n"
         f"[bold cyan]Swap:[/] [dim]{ram['swap_used_gb']:.1f} GB / {ram['swap_total_gb']:.1f} GB[/]"
@@ -734,7 +960,7 @@ def render_dashboard(power_monitor=None):
     t_sys.add_column(ratio=1)
     t_sys.add_row(
         Panel(cpu_text, title="[bold cyan]Processor (12-Core Xeon)[/]", box=box.ROUNDED),
-        Panel(ram_text, title="[bold cyan]System Memory (64 GB)[/]", box=box.ROUNDED)
+        Panel(ram_text, title=f"[bold cyan]System Memory ({round(ram['total_gb'] / 4) * 4:.0f} GB)[/]", box=box.ROUNDED)
     )
 
     # 3. Dual GPUs (Two Columns with live GPU Load % and VRAM %)
@@ -746,14 +972,17 @@ def render_dashboard(power_monitor=None):
     for i, g in enumerate(gpus):
         v_col = "magenta" if g["vram_pct"] < 75 else ("yellow" if g["vram_pct"] < 90 else "red")
         load_col = "green" if g["gpu_load_pct"] < 60 else ("yellow" if g["gpu_load_pct"] < 85 else "red")
+        t_col = "bold yellow" if g["temp_c"] < 80 else ("bold red" if g["temp_c"] >= 88 else "bold magenta")
+        role = "display" if g["display"] else "headless"
+        vk = f"Vulkan{g['vk']}" if g["vk"] is not None else "Vulkan?"
         gpu_t = Text.from_markup(
-            f"[bold magenta]Card:[/] AMD FirePro D500 [dim][{g['pci']}][/]\n"
+            f"[bold magenta]Card:[/] {g['id']} [dim][{g['pci']}][/]  |  [white]{role}[/]  |  DPM: [white]{g['dpm']}[/]\n"
             f"[bold magenta]Load:[/] {bar(g['gpu_load_pct'], 14, load_col)} [{load_col}]{g['gpu_load_pct']:5.1f}%[/]\n"
-            f"[bold magenta]VRAM:[/] {bar(g['vram_pct'], 14, v_col)} [{v_col}]{g['vram_pct']:5.1f}%[/] [dim]({g['vram_used_mb']:.0f}M)[/]\n"
+            f"[bold magenta]VRAM:[/] {bar(g['vram_pct'], 14, v_col)} [{v_col}]{g['vram_pct']:5.1f}%[/] [dim]({g['vram_used_mb']:.0f} / {g['vram_total_mb']:.0f}M)[/]\n"
             f"[bold magenta]Core:[/] [bold cyan]{g['sclk_mhz']:.0f} MHz[/]  |  VRAM: [bold cyan]{g['mclk_mhz']:.0f} MHz[/]\n"
-            f"[bold magenta]Temp:[/] [bold yellow]{g['temp_c']:.1f}°C[/]   |  Driver: [bold green]amdgpu/RADV[/]"
+            f"[bold magenta]Temp:[/] [{t_col}]{g['temp_c']:.1f}°C[/]   |  Driver: [bold green]amdgpu/RADV[/]"
         )
-        gpu_cells.append(Panel(gpu_t, title=f"[bold magenta]GPU {i}: FirePro D500 (Vulkan{i})[/]", box=box.ROUNDED))
+        gpu_cells.append(Panel(gpu_t, title=f"[bold magenta]{vk}: {g['name']}[/]", box=box.ROUNDED))
 
     if len(gpu_cells) == 2:
         t_gpu.add_row(gpu_cells[0], gpu_cells[1])
@@ -772,7 +1001,7 @@ def render_dashboard(power_monitor=None):
             f"[bold yellow]⚡ ACTIVE SYNTHETIC BENCHMARK RUNNING[/]\n"
             f"[bold yellow]Tool:[/]     llama-bench [dim](PID: {b['pid']})[/]  |  [bold cyan]CPU:[/] {b['cpu_pct']:.1f}%  |  [bold cyan]Threads:[/] {b['threads']}\n"
             f"[bold yellow]Model:[/]    [bold white]{b['model']}[/]\n"
-            f"[bold yellow]Offload:[/]  [bold magenta]{b['ngl']} layers[/] | Split: [bold green]{b['split']} ({b['ts']})[/] | Context: [white]{b['ctx']}[/]"
+            f"[bold yellow]Offload:[/]  {describe_placement(b, gpus)}"
         )
         panels.append(Panel(bench_text, title="[bold yellow]● LLAMA-BENCH ACTIVE TEST[/]", box=box.ROUNDED, style="yellow"))
 
@@ -783,7 +1012,7 @@ def render_dashboard(power_monitor=None):
             f"[bold yellow]⚡ ACTIVE INTERACTIVE INFERENCE RUNNING[/]\n"
             f"[bold yellow]Tool:[/]     llama-cli [dim](PID: {c['pid']})[/]  |  [bold cyan]CPU:[/] {c['cpu_pct']:.1f}%\n"
             f"[bold yellow]Model:[/]    [bold white]{c['model']}[/]\n"
-            f"[bold yellow]Offload:[/]  [bold magenta]{c['ngl']} layers[/] | Split: [bold green]{c['split']} ({c['ts']})[/]"
+            f"[bold yellow]Offload:[/]  {describe_placement(c, gpus)}"
         )
         panels.append(Panel(cli_text, title="[bold yellow]● LLAMA-CLI ACTIVE PROMPT[/]", box=box.ROUNDED, style="yellow"))
 
@@ -795,20 +1024,14 @@ def render_dashboard(power_monitor=None):
         prompt_t = metrics.get('llamacpp:prompt_tokens_total', '0')
         proc_req = metrics.get('llamacpp:requests_processing', '0')
         gen_tps = float(metrics.get('llamacpp:predicted_tokens_seconds', '0') or 0)
-        fa_badge = f" | FA: [bold green]{s['fa']}[/]" if s.get("fa") else ""
-
         if s.get("is_router") and not s.get("has_model"):
-            offload_line = "[dim]Waiting for request (auto-loads optimal Mac Pro preset with --models-max 1)[/]"
-        elif s["ngl"] == "0":
-            offload_line = f"[bold magenta]0 layers (64 GB ECC Pure CPU)[/] | Threads: [bold green]{s['threads']}[/] | Context: [white]{s['ctx']} tokens[/]"
-        elif s["ngl"] in ("24", "26"):
-            offload_line = f"[bold magenta]{s['ngl']}/48 layers (Hybrid D500 + Xeon)[/] | Split: [bold green]{s['split']} ({s['ts']})[/]{fa_badge} | Ctx: [white]{s['ctx']}[/]"
+            offload_line = "[dim]Waiting for request (router loads the matching preset on demand, --models-max 1)[/]"
         else:
-            offload_line = f"[bold magenta]{s['ngl']} layers (Dual D500s)[/] | Split: [bold green]{s['split']} ({s['ts']})[/]{fa_badge} | Ctx: [white]{s['ctx']}[/]"
+            offload_line = f"{describe_placement(s, gpus)}  |  Threads: [white]{s['threads']}[/]  |  Ctx: [white]{s['ctx']}[/]"
 
         speed_part = f"  |  Gen: [bold yellow]{gen_tps:.1f} tok/s[/]" if gen_tps > 0 else ""
         inf_t = Text.from_markup(
-            f"[bold green]Process:[/]   llama-server [dim](PID: {s['pid']})[/]  |  [bold cyan]CPU:[/] {s['cpu_pct']:.1f}%  |  [bold cyan]RAM:[/] {s['mem_mb']:.0f} MB  |  [bold yellow]Port:[/] 8080 [dim](OpenAI API)[/]\n"
+            f"[bold green]Process:[/]   llama-server [dim](PID: {s['pid']})[/]  |  [bold cyan]CPU:[/] {s['cpu_pct']:.1f}%  |  [bold cyan]RAM:[/] {s['mem_mb']:.0f} MB  |  [bold yellow]Port:[/] {s.get('router_port') or s['port']} [dim](OpenAI API)[/]\n"
             f"[bold green]Model:[/]     [bold yellow]{s['model']}[/]\n"
             f"[bold green]Offload:[/]   {offload_line}\n"
             f"[bold green]API Stats:[/] Active Slots: [bold green]{proc_req}/{s['slots']}[/]  |  Tokens Gen: [bold yellow]{pred}[/]  |  Prompt: [bold cyan]{prompt_t}[/]{speed_part}"
@@ -818,12 +1041,15 @@ def render_dashboard(power_monitor=None):
     if not panels:
         idle_t = Text.from_markup(
             "[dim]No active llama.cpp process currently running.[/dim]\n"
-            "[bold white]Start server:[/] [cyan]~/serve.sh[/]\n"
-            "[bold white]Run bench:[/]    [cyan]~/llama.cpp/build/bin/llama-bench -m ~/models/... -ngl 99 -sm layer -ts 1/1[/]"
+            "[bold white]Start server:[/] [cyan]trashcan-mode ai[/] [dim](or ~/serve.sh)[/]\n"
+            "[bold white]Run bench:[/]    [cyan]~/llama.cpp/build/bin/llama-bench -m ~/models/... -ngl 99 -sm none -mg 0 -fa 0[/]"
         )
         panels.append(Panel(idle_t, title="[dim]○ LLAMA.CPP ENGINE [STANDBY / IDLE][/]", box=box.ROUNDED, style="dim"))
 
-    # 5. Power & Efficiency Panel
+    # 5. Thermal governor & mode
+    panels.append(_render_thermal_panel(get_thermal_info()))
+
+    # 6. Power & Efficiency Panel
     power_snap = power_monitor.sample() if power_monitor else None
     panels.append(_render_power_panel(power_snap, gen_tps=gen_tps))
 
