@@ -137,7 +137,7 @@ trash-ai hashtag --caption "Reviving a 2013 Mac Pro for local AI"
 trash-ai code --file src/Main.kt --lines 10-65 "Review this Compose layout"
 trash-ai alt-text --html screenshot.jpg
 ```
-*(Optional: set `TRASH_AI_SSH_TARGET=user@<mac-pro-ip>` to let `trash-ai` auto-start `llama-server` over SSH if it isn't running yet. On a D700 node with the service installed, prefer `trashcan-mode ai`: SSH auto-start launches the server outside systemd and replaces the node's preset file with your workstation's copy. `trash-ai` does not send an API key yet.)*
+*(Optional: set `TRASH_AI_SSH_TARGET=user@<mac-pro-ip>` to let `trash-ai` start `trashcan-llama.service` over SSH if the router isn't running yet. The node's own presets are used; nothing is copied from the workstation. The SSH user needs a polkit or sudoers rule allowing `start` on that one unit (see the `trash-ai` docstring). With the headless coupling installed, this stops the desktop, as `trashcan-mode ai` does. `trash-ai` does not send an API key yet.)*
 
 ### 4. Thermal Governor (`trashcan-thermal` / [`scripts/trashcan-thermal`](scripts/trashcan-thermal))
 > **NOTE:** Upstream's defaults (GPU DPM forced high on both cards) do not account for GPU heat in fan control. On D700 machines, especially with a CPU-only fan daemon such as `mbpfan`, this WILL CAUSE SMC-triggered thermal shutdowns. Sustained operation near thermal limits can damage GPU adhesion to heat-sinks and also shorten hardware life.
