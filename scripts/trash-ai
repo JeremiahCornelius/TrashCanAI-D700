@@ -8,8 +8,29 @@ each task's most hardware-optimized configuration.
 Environment variables:
   TRASH_AI_HOST        Mac Pro IP or hostname (default: 127.0.0.1)
   TRASH_AI_PORT        Router port (default: 8080)
-  TRASH_AI_SSH_TARGET  Optional SSH user@host to auto-start ~/serve.sh if offline
+  TRASH_AI_SSH_TARGET  Optional SSH user@host to auto-start the router service if offline
   TRASH_AI_SSH_KEY     Optional path to SSH private key for auto-start
+
+TrashCanAI-D700 (interim revision):
+  SSH auto-start now starts the node's systemd unit (trashcan-llama.service)
+  instead of launching llama-server by hand, and no longer pushes this
+  workstation's trashcan-models.ini to the node. The old path bypassed the
+  unit's drop-in environment (GGML_VK_VISIBLE_DEVICES,
+  GGML_VK_MAX_NODES_PER_SUBMIT), the display-manager coupling and serve.sh's
+  API key, and could reinstate D500 split + flash-attention presets that
+  crash Southern Islands GPUs.
+
+  The SSH user needs permission to start that one unit without a password.
+  Either (polkit, preferred):
+    /etc/polkit-1/rules.d/50-trashcan-llama.rules
+      polkit.addRule(function(action, subject) {
+        if (action.id == "org.freedesktop.systemd1.manage-units" &&
+            action.lookup("unit") == "trashcan-llama.service" &&
+            action.lookup("verb") == "start" &&
+            subject.user == "<you>") { return polkit.Result.YES; }
+      });
+  or (sudoers, via visudo -f /etc/sudoers.d/trashcan-llama):
+      <you> ALL=(root) NOPASSWD: /usr/bin/systemctl start trashcan-llama.service
 """
 
 from __future__ import annotations
@@ -32,7 +53,8 @@ DEFAULT_PORT = int(os.environ.get("TRASH_AI_PORT") or "8080")
 SSH_TARGET = os.environ.get("TRASH_AI_SSH_TARGET", "").strip()
 SSH_KEY = os.environ.get("TRASH_AI_SSH_KEY", "").strip()
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PRESETS_LOCAL = REPO_ROOT / "scripts" / "trashcan-models.ini"
+# D700: PRESETS_LOCAL removed; the node's own ~/.trashcan-models.ini is authoritative.
+REMOTE_UNIT = "trashcan-llama.service"
 MAX_FILE_CHARS = 10000
 
 MODEL_PROFILES: dict[str, dict[str, str]] = {
@@ -92,7 +114,8 @@ def start_macpro_router(host: str, port: int) -> None:
     if not SSH_TARGET:
         raise RuntimeError(
             f"Mac Pro router at {base_url(host, port)} is unreachable. "
-            f"Start it on your Mac Pro with '~/serve.sh' (or set TRASH_AI_HOST=<ip> "
+            f"Start it on your Mac Pro with 'trashcan-mode ai' or "
+            f"'sudo systemctl start {REMOTE_UNIT}' (or set TRASH_AI_HOST=<ip> "
             f"and optionally TRASH_AI_SSH_TARGET=user@<ip> for SSH auto-start)."
         )
 
@@ -104,22 +127,28 @@ def start_macpro_router(host: str, port: int) -> None:
         ssh_cmd.extend(["-i", SSH_KEY])
     ssh_cmd.append(SSH_TARGET)
 
-    if PRESETS_LOCAL.exists():
-        ini_data = PRESETS_LOCAL.read_text(encoding="utf-8")
-        subprocess.run(
-            [*ssh_cmd, 'sed "s|/home/YOUR_USER/models|${HOME}/models|g" > ~/.trashcan-models.ini'],
-            input=ini_data,
-            text=True,
-            check=True,
-        )
-
-    launch_cmd = (
-        f"setsid ~/llama.cpp/build/bin/llama-server "
-        f"--models-preset ~/.trashcan-models.ini --models-max 1 "
-        f"--host 0.0.0.0 --port {port} --metrics "
-        f"> ~/llama-server.log 2>&1 < /dev/null &"
+    # D700: start the node's systemd unit rather than a hand-launched llama-server,
+    # so its drop-in environment, display-manager coupling and API key apply.
+    # 'systemctl start' succeeds via a polkit rule; 'sudo -n' via a sudoers rule.
+    # Neither path prompts: SSH has no TTY, so a missing rule fails fast.
+    # The node's presets are not touched.
+    start_cmd = (
+        f"if ! systemctl cat {REMOTE_UNIT} >/dev/null 2>&1; then "
+        f"echo 'trash-ai: {REMOTE_UNIT} is not installed on this node "
+        f"(run restore-trashcan.sh --enable-server-service)' >&2; exit 3; fi; "
+        f"systemctl start --no-ask-password {REMOTE_UNIT} 2>/dev/null "
+        f"|| sudo -n /usr/bin/systemctl start {REMOTE_UNIT}"
     )
-    subprocess.run([*ssh_cmd, launch_cmd], check=True)
+    res = subprocess.run([*ssh_cmd, start_cmd], text=True, capture_output=True)
+    if res.returncode != 0:
+        detail = (res.stderr or "").strip().splitlines()
+        hint = ("" if res.returncode == 3 else
+                ". Grant the SSH user a polkit or sudoers rule for that unit "
+                "(see `trash-ai` docstring), or start it on the node with 'trashcan-mode ai'")
+        raise RuntimeError(
+            f"Could not start {REMOTE_UNIT} on {SSH_TARGET}"
+            + (f": {detail[-1]}" if detail else "") + hint
+        )
 
     deadline = time.time() + 30.0
     while time.time() < deadline:

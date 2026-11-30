@@ -3,6 +3,17 @@
 # TrashCanAI: Minimal Driver + llama.cpp Setup Script for 2013 Mac Pro (MacPro6,1)
 # For full one-command setup including systemd tuning, trash-top, serve.sh,
 # trash-ai, and GGUF models, see scripts/restore-trashcan.sh.
+#
+# TrashCanAI-D700 (interim revision): aligned with restore-trashcan.sh so this
+# minimal path cannot reintroduce the conditions behind SMC thermal shutdowns
+# or a mis-targeted build:
+#   * build capped at half the physical cores, niced, pinned one logical CPU
+#     per core (was -j$(nproc): 24 threads on the single shared thermal core)
+#   * refuses to build without the trashcan-thermal governor running unless
+#     TRASHCAN_ALLOW_UNGUARDED=1 (or interactive confirmation)
+#   * GGML_NATIVE=OFF with every ISA stated (with the default NATIVE=ON the
+#     explicit Ivy Bridge flags are ignored)
+#   * ggml-org repository URL; a pinned (detached) checkout is left as is
 # ==============================================================================
 
 set -euo pipefail
@@ -105,10 +116,16 @@ echo ""
 LLAMA_DIR="$HOME/llama.cpp"
 if [ ! -d "$LLAMA_DIR" ]; then
     echo "[+] Cloning llama.cpp into $LLAMA_DIR..."
-    git clone https://github.com/ggerganov/llama.cpp.git "$LLAMA_DIR"
+    git clone https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"   # D700: was ggerganov (redirect)
 else
     echo "[+] Updating llama.cpp in $LLAMA_DIR..."
-    cd "$LLAMA_DIR" && git pull
+    # D700: 'git pull' fails on a pinned (detached) checkout and set -e aborted the run
+    cd "$LLAMA_DIR"
+    if git symbolic-ref -q HEAD >/dev/null; then
+        git pull --ff-only || echo "[!] git pull failed; building the current checkout"
+    else
+        echo "[+] Pinned checkout ($(git rev-parse --short HEAD)); not pulling"
+    fi
 fi
 
 cd "$LLAMA_DIR"
@@ -116,12 +133,18 @@ mkdir -p build && cd build
 
 echo "[+] Configuring CMake for Ivy Bridge AVX + Vulkan Dual-GPU..."
 if [ "$HAS_AVX2" -eq 0 ]; then
+    # D700: GGML_NATIVE=OFF so these flags apply; with NATIVE=OFF every ISA
+    # defaults ON, so BMI2/AVX512 must be stated too (Ivy Bridge has neither).
     cmake .. \
         -DGGML_VULKAN=ON \
+        -DGGML_NATIVE=OFF \
+        -DGGML_SSE42=ON \
         -DGGML_AVX=ON \
         -DGGML_AVX2=OFF \
         -DGGML_FMA=OFF \
         -DGGML_F16C=ON \
+        -DGGML_BMI2=OFF \
+        -DGGML_AVX512=OFF \
         -DCMAKE_BUILD_TYPE=Release
 else
     cmake .. \
@@ -129,8 +152,31 @@ else
         -DCMAKE_BUILD_TYPE=Release
 fi
 
-echo "[+] Compiling llama.cpp using $(nproc) cores..."
-cmake --build . --config Release -j"$(nproc)"
+# D700: thermal preflight. The CPU and both GPUs share one heatsink and fan; an
+# all-core build without the governor is the load that triggered SMC shutdowns.
+if ! systemctl is-active --quiet trashcan-thermal 2>/dev/null; then
+    echo "[!] trashcan-thermal is not running: the fan will not follow build heat."
+    if systemctl is-active --quiet mbpfan 2>/dev/null; then
+        echo "[!] mbpfan is active and steers the fan from CPU temperature only."
+    fi
+    echo "    Install it with scripts/restore-trashcan.sh, or scripts/trashcan-recover.sh."
+    if [ "${TRASHCAN_ALLOW_UNGUARDED:-0}" != "1" ]; then
+        read -p "    Build anyway at reduced parallelism? [y/N]: " -r BUILD_ANYWAY || BUILD_ANYWAY=""
+        [[ "$BUILD_ANYWAY" =~ ^[Yy]$ ]] || { echo "Aborting build."; exit 1; }
+    fi
+fi
+
+# D700: half the physical cores, one logical CPU per core, low priority
+# (the Vulkan shader generator spawns its own threads regardless of -j)
+PHYS_CORES=$(lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l || true)   # || true: set -o pipefail
+[ "${PHYS_CORES:-0}" -ge 1 ] || PHYS_CORES=$(nproc)
+JOBS="${JOBS:-$(( PHYS_CORES / 2 > 0 ? PHYS_CORES / 2 : 1 ))}"
+CPULIST=$(lscpu -p=CPU,CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -s -t, -k3,3n -k2,2n -u | head -n "$JOBS" | cut -d, -f1 | paste -sd, - || true)
+RUNNER=(nice -n 10)
+[ -n "$CPULIST" ] && command -v taskset >/dev/null 2>&1 && RUNNER+=(taskset -c "$CPULIST")
+
+echo "[+] Compiling llama.cpp with -j${JOBS}${CPULIST:+ on CPUs $CPULIST} (was -j$(nproc))..."
+"${RUNNER[@]}" cmake --build . --config Release -j"$JOBS"
 
 echo ""
 echo "======================================================================"
