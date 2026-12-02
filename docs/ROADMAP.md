@@ -25,20 +25,28 @@ Moves from a home-directory layout to an administered system layout.
 
 | What | Location |
 |---|---|
-| llama.cpp binaries, examples, build artifacts | **`/opt/llama.cpp`** (custom system package, per FHS/LSB `/opt/<package>`) |
+| llama.cpp source and build tree | `<projectdir>/build/` in the user's clone (git-ignored, persistent) |
+| llama.cpp binaries, libraries, examples | **`/opt/llama.cpp`** (custom system package, per FHS/LSB `/opt/<package>`), `root:root`, read-only to the service |
+| Config (`models.ini`, `api-key`) | **`/etc/opt/trashcan/`** (FHS `/etc/opt/<package>`) |
 | Models | `/var/lib/llm/models` (2775 `llm:llm`, setgid) |
-| Config (`models.ini`, `api-key`) | `/etc/trashcan/` |
 | Utilities (`trash-serve`, `trash-models`, `trash-top`, `gpu-matrix`, ...) | `/usr/local/bin`, without `.py`/`.sh` suffixes; the shebang does the invocation |
+
+Decided:
+
+- **Build and install ownership.** The logged-in user runs the installer and the build, with `sudo` only for privileged steps. llama.cpp is cloned and built under `<projectdir>/build/`, then installed with `sudo cmake --install` into `/opt/llama.cpp`, owned `root:root`. The `llm` service account runs the binaries but can't modify them.
+  - Not `/tmp`: on Debian 13 and later `/tmp` is a RAM-backed tmpfs, emptied at reboot and aged out by systemd, so a failed or paused build couldn't be inspected or resumed. A persistent tree in the project directory lets a re-run continue the incremental build.
+  - `build/` is added to `.gitignore`.
+  - The thermal-guarded build (job cap, `taskset`, pause/resume) is unchanged; it runs as the user.
+  - Shared libraries are kept (not a static build), so `libllama`/`libggml*` stay separately inspectable, replaceable and debuggable. Installed binaries find them through the install RPATH: `-DCMAKE_INSTALL_RPATH='$ORIGIN/../lib'` (relative, so the tree is relocatable; no `ld.so.conf.d` entry). The installer verifies with `ldd` that no `/opt/llama.cpp/bin` binary has a `not found` library and that none resolves into the build tree.
+- **Config in `/etc/opt/trashcan`.** Kept separate from `/etc` proper, per FHS for `/opt` packages. `api-key` is `root:llm 0640`; `models.ini` is `root:llm 0644` (approved).
+- **Models stay in `/var/lib/llm/models`,** not `/var/opt/trashcan`. The model store is meant to be shared with other applications and containers on the host, so it is not owned by this package's namespace. `/opt/var/lib/llm` was considered and rejected: non-standard, and `/opt` is often on a smaller partition than `/var`.
+
+Also in this milestone:
 
 - `llm` system service account and group own `/var/lib/llm` and run the router service. The polkit rule grants the `llm` group `start` on `trashcan-llama.service`; restore adds the installing user to `llm`.
 - `trash-models` re-execs as `llm` for downloads (atomic `.part`, resumable, size check).
-- Migration is automatic, with no manual steps: `~/models` is moved (not re-downloaded) and llama.cpp is rebuilt for `/opt/llama.cpp`.
+- Migration is automatic, with no manual steps: `~/models` is moved (not re-downloaded), `/etc/trashcan` or `~/.trashcan-models.ini` / `~/.trashcan-api-key` move to `/etc/opt/trashcan`, and llama.cpp is rebuilt and installed to `/opt/llama.cpp`.
 - Docs (hardware guide Step 1, benchmark guide, model strategy) change in the same commit as the scripts. This includes the `trashcan-mode hold/resume` replacement for the marker-file router stop/start.
-
-Open decisions for this milestone:
-
-- **Build and install ownership under `/opt`.** The earlier plan built llama.cpp in place as `llm`. As a system package, the conventional pattern is: build unprivileged in a staging tree, then `cmake --install` into `/opt/llama.cpp`, owned `root:root` and read-only to the service. `llm` executes the binaries but can't modify them.
-- **Strict FHS placement.** Strict FHS puts config for an `/opt` package in `/etc/opt/<pkg>` and its variable data in `/var/opt/<pkg>`. The chosen `/etc/trashcan` + `/var/lib/llm` split is a common Debian-style practice. Keep it unless strict compliance matters.
 
 ## 3. Optimization plan (proposed tag `v0.5-d700`)
 
@@ -51,7 +59,7 @@ Expected outcome, unverified until measured: roughly 1.3–2x decode on code and
 3. **MTP presets** for models that ship MTP heads (the pinned build supports them).
 4. **MoE placement presets.** Attention and shared weights on card 0; some layers' experts on card 1 via `-ot`; the rest on the CPU via `--n-cpu-moe`. CPU settings: `--threads 12`, `--threads-batch 24`, `--mlock`.
 5. **KV and prefix reuse.** `-ctk/-ctv q8_0`, `--cache-reuse`, slot save/restore for agent workloads.
-6. **`trash-tune` harness** (idempotent, re-runnable, installs to `/usr/local/bin`). Per model, it sweeps draft on/off, `--draft-max`, the `-ot` and `--n-cpu-moe` splits, and KV type with `llama-bench` / `llama-speculative`. It records tok/s and acceptance, then writes the winning settings into `/etc/trashcan/models.ini`.
+6. **`trash-tune` harness** (idempotent, re-runnable, installs to `/usr/local/bin`). Per model, it sweeps draft on/off, `--draft-max`, the `-ot` and `--n-cpu-moe` splits, and KV type with `llama-bench` / `llama-speculative`. It records tok/s and acceptance, then writes the winning settings into `/etc/opt/trashcan/models.ini`.
 7. **Workload routing.** Speculative presets for code and structured output, plain presets for creative chat, through the llama-server router.
 
 Optional, bounded: a Radiance `--no-hip` CPU-only benchmark against trash-heavy's 2.5 tok/s CPU baseline. Adopt only on a clear win.
