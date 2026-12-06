@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# trashcan-thermal — MacPro6,1 thermal governor for TrashCanAI   (rev 2)
+# trashcan-thermal — MacPro6,1 thermal governor for TrashCanAI   (rev 2.1)
 #
 #   * Fan control on a curve driven by the hottest CPU package / GPU die / any
 #     SMC sensor listed in SMC_DRIVE_SENSORS.
@@ -225,6 +225,10 @@ fan_set_auto() {   # hand the fan back to the SMC (only possible when fanN_manua
 }
 
 near() { local a=$1 b=$2; [ $(( a > b ? a - b : b - a )) -le 60 ]; }
+# D700-fix: near() is only for verifying a write. Deciding whether to write uses
+# an exact compare: with FAN_STEP=50, a floor of fanmax-50 (1850 of 1900) was
+# "near" the 1900 target, so the top step was never written and the fan held
+# at 1850 rpm under full load (seen in a dual-GPU soak on gort).
 
 fan_apply() {   # $1 = target rpm; returns 1 if a 'min' write did not stick
     local want=$1 id max w cur bad=0
@@ -237,13 +241,13 @@ fan_apply() {   # $1 = target rpm; returns 1 if a 'min' write did not stick
             fi
             local oa; oa=$(fan_out_attr "$id")
             cur=$(rd "$oa")
-            isnum "$cur" && near "$cur" "$w" || echo "$w" 2>/dev/null > "$oa"
+            [ "$cur" = "$w" ] || echo "$w" 2>/dev/null > "$oa"   # D700-fix: exact compare
         else
             if [ -e "$SMC/fan${id}_manual" ]; then
                 [ "$(rd "$SMC/fan${id}_manual")" = 0 ] || echo 0 2>/dev/null > "$SMC/fan${id}_manual"
             fi
             cur=$(rd "$SMC/fan${id}_min")
-            if ! { isnum "$cur" && near "$cur" "$w"; }; then
+            if [ "$cur" != "$w" ]; then   # D700-fix: exact compare; near() only verifies below
                 echo "$w" 2>/dev/null > "$SMC/fan${id}_min"
                 cur=$(rd "$SMC/fan${id}_min")
                 isnum "$cur" && near "$cur" "$w" || bad=1
